@@ -8,15 +8,15 @@
 
 namespace ov::genai {
 
-class WhisperStatefullDecoder : public WhisperDecoder {
+class WhisperStatefulDecoder : public WhisperDecoder {
 public:
-    WhisperStatefullDecoder(const std::filesystem::path& models_path,
-                            const std::string& device,
-                            const ov::AnyMap& properties,
-                            const ov::PartialShape& lhs_shape,
-                            const bool decompose_cross_attention_spda_ops);
+    WhisperStatefulDecoder(const std::filesystem::path& models_path,
+                           const std::string& device,
+                           const ov::AnyMap& properties,
+                           const ov::PartialShape& lhs_shape,
+                           const bool decompose_cross_attention_spda_ops);
 
-    explicit WhisperStatefullDecoder(ov::CompiledModel compiled_model);
+    explicit WhisperStatefulDecoder(ov::CompiledModel compiled_model);
 
     void start_async(const Tensor& encoder_hidden_state, const Tensor& input_ids, const Tensor& beam_idx) override;
 

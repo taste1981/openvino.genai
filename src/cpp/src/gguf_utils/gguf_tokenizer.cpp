@@ -133,18 +133,33 @@ ov::OutputVector add_ragged_dimension(const ov::OutputVector& inputs) {
     return res;
 }
 
-bool is_special_token(int32_t token_type) {
-    return token_type == 3 || token_type == 4;
+// GGUF token_type values (llama_token_type), used as stored in the file.
+enum GGUFTokenType : int32_t {
+    GGUF_TOKEN_NORMAL = 1,
+    GGUF_TOKEN_UNKNOWN = 2,
+    GGUF_TOKEN_CONTROL = 3,
+    GGUF_TOKEN_USER_DEFINED = 4,
+    GGUF_TOKEN_UNUSED = 5,
+    GGUF_TOKEN_BYTE = 6,
+};
+
+// Tokens matched as a whole during encoding instead of being split by the model.
+bool is_atomic_token(int32_t token_type) {
+    return token_type == GGUF_TOKEN_CONTROL || token_type == GGUF_TOKEN_USER_DEFINED;
+}
+
+// Tokens removed by skip_special_tokens. USER_DEFINED tokens such as </think> stay visible.
+// Unlike llama.cpp, known EOG/FIM tokens are not promoted to CONTROL at load time.
+bool is_skipped_on_decode(int32_t token_type) {
+    return token_type == GGUF_TOKEN_CONTROL;
 }
 
 std::string quote_meta(const std::string& str) {
     std::string result = "(";
-    
-    // Only ASCII punctuation needs escaping. Bytes of multi-byte UTF-8 characters (e.g. the fullwidth
-    // bar and the lower one-eighth block in "<｜begin▁of▁sentence｜>") must stay together: a
-    // backslash between them makes the pattern invalid UTF-8 and the token never matches.
-    for (unsigned char c : str) {
-        if (c < 0x80 && !std::isalnum(c) && c != '_') {
+    for (char c : str) {
+        const auto byte = static_cast<unsigned char>(c);
+        // Escaping UTF-8 bytes of non-ASCII characters would break the regex.
+        if (byte < 0x80 && !std::isalnum(byte) && c != '_') {
             result += '\\';
         }
         result += static_cast<char>(c);
@@ -394,12 +409,17 @@ std::vector<uint8_t> apply_unicode_to_bytes(const std::string& token) {
     return res;
 }
 
-std::vector<std::vector<uint8_t>> parse_bbpe_vocab(const std::vector<std::string>& vocab, bool byte_encode = true) {
+std::vector<std::vector<uint8_t>> parse_bbpe_vocab(const std::vector<std::string>& vocab,
+                                                   const ov::Tensor& token_types,
+                                                   bool byte_encode = true) {
     std::vector<std::vector<uint8_t>> res;
-    for (const auto& token : vocab) {
+    const int32_t* types = token_types.data<int32_t>();
+    for (size_t i = 0; i < vocab.size(); ++i) {
+        const auto& token = vocab[i];
         // gpt2 uses GPT-2 unicode->byte decoding; gemma4's raw-UTF8 vocab is taken verbatim.
-        res.push_back(byte_encode ? apply_unicode_to_bytes(token)
-                                  : std::vector<uint8_t>(token.begin(), token.end()));
+        // Atomic tokens are stored as literal UTF-8 text, as in llama.cpp.
+        const bool literal = !byte_encode || is_atomic_token(types[i]);
+        res.push_back(literal ? std::vector<uint8_t>(token.begin(), token.end()) : apply_unicode_to_bytes(token));
     }
     return res;
 }
@@ -436,7 +456,11 @@ ov::OutputVector parse_bbpe_config(const std::map<std::string, GGUFMetaData>& to
     if (auto val = std::get_if<std::vector<std::string>>(&tokenizer_config.at("tokens"))) {
         vocab_from_config = *val;
     }
-    auto vocab = parse_bbpe_vocab(vocab_from_config, byte_encode);
+    ov::Tensor token_types{};
+    if (auto val = std::get_if<ov::Tensor>(&tokenizer_config.at("token_type"))) {
+        token_types = *val;
+    }
+    auto vocab = parse_bbpe_vocab(vocab_from_config, token_types, byte_encode);
     auto vocab_const = create_string_constant(vocab);
 
     inputs.insert(inputs.end(), vocab_const.begin(), vocab_const.end());
@@ -475,20 +499,11 @@ ov::OutputVector parse_bbpe_config(const std::map<std::string, GGUFMetaData>& to
     inputs.insert(inputs.end(), right_merges_const.begin(), right_merges_const.end());
 
     // 3. Extract special tokens
-    ov::Tensor token_types{};
-    std::vector<std::string> tokens{};
-    if (auto val = std::get_if<std::vector<std::string>>(&tokenizer_config.at("tokens"))) {
-        tokens = *val;
-    }
-    if (auto val = std::get_if<ov::Tensor>(&tokenizer_config.at("token_type"))) {
-        token_types = *val;
-    }
-
     std::vector<std::vector<uint8_t>> special_tokens;
     std::vector<int32_t> special_token_indices;
 
     for (size_t i = 0; i < vocab.size(); ++i) {
-        if (is_special_token(token_types.data<int32_t>()[i])) {
+        if (is_atomic_token(token_types.data<int32_t>()[i])) {
             special_tokens.push_back(vocab[i]);
             special_token_indices.push_back(static_cast<int32_t>(i));
         }
@@ -693,7 +708,7 @@ std::tuple<std::shared_ptr<ov::Model>, std::shared_ptr<ov::Model>> create_senten
     // Control and user-defined pieces found in the text are single tokens (llama.cpp parses them as special).
     std::vector<std::pair<std::string, int32_t>> specials;
     for (size_t i = 0; i < tokens.size() && i < types.size(); i++) {
-        if (is_special_token(types[i]) && !tokens[i].empty()) specials.emplace_back(tokens[i], static_cast<int32_t>(i));
+        if (is_atomic_token(types[i]) && !tokens[i].empty()) specials.emplace_back(tokens[i], static_cast<int32_t>(i));
     }
     std::sort(specials.begin(), specials.end(), std::greater<>());
     std::vector<std::string> special_strings;
@@ -778,7 +793,7 @@ std::tuple<std::shared_ptr<ov::Model>, std::shared_ptr<ov::Model>> create_wordpi
     std::vector<std::string> special_tokens;
     const auto* types = token_types.data<int32_t>();
     for (size_t i = 0; i < tokens.size(); ++i) {
-        if (is_special_token(types[i])) special_tokens.push_back(tokens[i]);
+        if (is_atomic_token(types[i])) special_tokens.push_back(tokens[i]);
     }
     const std::string special_re = join_special_tokens(special_tokens);
     ov::OutputVector split_in = outputs;
@@ -804,7 +819,7 @@ std::tuple<std::shared_ptr<ov::Model>, std::shared_ptr<ov::Model>> create_wordpi
         if (t.compare(0, word_start.size(), word_start) == 0) {
             wp_vocab.push_back(t.substr(word_start.size()));
         } else {
-            wp_vocab.push_back(is_special_token(types[i]) ? t : "##" + t);
+            wp_vocab.push_back(is_atomic_token(types[i]) ? t : "##" + t);
         }
     }
     auto vocab_const = create_string_constant(wp_vocab);
@@ -837,7 +852,7 @@ std::tuple<std::shared_ptr<ov::Model>, std::shared_ptr<ov::Model>> create_wordpi
     detok_in.insert(detok_in.end(), pieces_const.begin(), pieces_const.end());
     std::vector<int32_t> skip_ids;
     for (size_t i = 0; i < tokens.size(); ++i) {
-        if (is_special_token(types[i])) skip_ids.push_back(static_cast<int32_t>(i));
+        if (is_skipped_on_decode(types[i])) skip_ids.push_back(static_cast<int32_t>(i));
     }
     auto skip_const = std::make_shared<v0::Constant>(element::i32, ov::Shape{skip_ids.size()}, skip_ids);
     auto zero = std::make_shared<v0::Constant>(element::i32, ov::Shape{1}, 0);
@@ -1122,7 +1137,7 @@ static ov::OutputVector parse_spm_config(const std::map<std::string, GGUFMetaDat
     std::vector<std::vector<uint8_t>> special_pieces;
     std::vector<int32_t> special_ids;
     for (size_t i = 0; i < vocab.size(); ++i) {
-        if (is_special_token(token_types[i])) {
+        if (is_atomic_token(token_types[i])) {
             special_pieces.emplace_back(vocab[i].begin(), vocab[i].end());
             special_ids.push_back(static_cast<int32_t>(i));
         }
@@ -1208,10 +1223,11 @@ build_tokenizer_models(const std::shared_ptr<void>& shared_object_ov_tokenizers,
         token_types = *val;
     }
 
+    OPENVINO_ASSERT(token_types.get_size() == tokens.size(), "[gguf tokenizer] 'token_type' array size != vocab size");
     const auto token_types_data = token_types.data<int32_t>();
 
     for (size_t i = 0; i < tokens.size(); ++i) {
-        if (is_special_token(token_types_data[i])) {
+        if (is_atomic_token(token_types_data[i])) {
             special_tokens.push_back(tokens[i]);
         }
     }
@@ -1383,12 +1399,16 @@ build_tokenizer_models(const std::shared_ptr<void>& shared_object_ov_tokenizers,
         detokenizer = std::make_shared<Model>(packed, ParameterVector{detokenizer_input}, "detokenizer");
     } else {
         // BPE detokenizer: VocabDecoder + FuzeRagged + UTF8Validate. gpt2 uses GPT-2 byte
-        // decoding of the vocab; gemma4 pieces decode to raw UTF-8 ("▁" -> space, "<0xHH>" -> the byte).
+        // decoding of the vocab; gemma4 pieces decode to raw UTF-8 ("▁" -> space, "<0xHH>" -> the
+        // byte). Atomic tokens stay literal in both.
         std::vector<std::vector<uint8_t>> vocab;
         if (effective_model == "gemma4") {
-            for (const auto& t : tokens) vocab.push_back(decoded_piece(t));
+            for (size_t i = 0; i < tokens.size(); ++i) {
+                vocab.push_back(is_atomic_token(token_types.data<int32_t>()[i]) ? raw_bytes(tokens[i])
+                                                                                : decoded_piece(tokens[i]));
+            }
         } else {
-            vocab = parse_bbpe_vocab(tokens);
+            vocab = parse_bbpe_vocab(tokens, token_types);
         }
         ov::OutputVector const_vocab = create_string_constant(vocab);
         OutputVector detokenizer_outputs = {detokenizer_input};
@@ -1396,7 +1416,7 @@ build_tokenizer_models(const std::shared_ptr<void>& shared_object_ov_tokenizers,
 
         std::vector<int32_t> special_token_ids;
         for (size_t i = 0; i < token_types.get_size(); ++i) {
-            if (is_special_token(token_types.data<int32_t>()[i]))
+            if (is_skipped_on_decode(token_types.data<int32_t>()[i]))
                 special_token_ids.push_back(static_cast<int32_t>(i));
         }
 

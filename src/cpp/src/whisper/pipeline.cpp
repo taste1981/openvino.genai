@@ -15,7 +15,7 @@
 #include "whisper/feature_extractor.hpp"
 #include "whisper/models.hpp"
 #include "whisper/models/decoder.hpp"
-#include "whisper/models/statefull_decoder.hpp"
+#include "whisper/models/stateful_decoder.hpp"
 #include "whisper/pipeline_base.hpp"
 #include "whisper/pipeline_static.hpp"
 #include "whisper/whisper.hpp"
@@ -132,7 +132,7 @@ public:
         m_generation_config.update_generation_config(properties_copy);
         ov::CompiledModel encoder_model = encoder;
         m_encoder = init_model(encoder_model);
-        m_decoder = std::make_shared<WhisperStatefullDecoder>(decoder);
+        m_decoder = std::make_shared<WhisperStatefulDecoder>(decoder);
 
         // If eos_token_id was not provided, take value
         if (m_generation_config.eos_token_id == -1) {
