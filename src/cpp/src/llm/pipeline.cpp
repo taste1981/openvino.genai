@@ -84,6 +84,33 @@ bool should_use_stateful_pipeline(bool is_npu_requested,
     return false;
 }
 
+// The GGML device runs a .gguf by itself: its plugin builds the model's ggml graphs from the GGUF
+// frontend at compile time, so there is no ov::Model to read or adapt here. Paged attention
+// (continuous batching) when it is requested explicitly, e.g. by a SchedulerConfig; a stateful
+// pipeline otherwise.
+bool is_ggml_gguf(const std::filesystem::path& models_path, const std::string& device) {
+    return device == "GGML" && ov::genai::is_gguf_model(models_path);
+}
+
+std::unique_ptr<ov::genai::LLMPipelineImplBase> create_ggml_pipeline(const std::filesystem::path& models_path,
+                                                                     const ov::genai::Tokenizer& tokenizer,
+                                                                     const ov::AnyMap& user_properties) {
+    using namespace ov::genai;
+    auto properties = utils::extract_attention_backend(user_properties).first;
+    utils::extract_extensions_to_core(properties);
+    // The GGUF reader options configure a conversion that this device does not do.
+    properties = gguf_utils::extract_gguf_properties(properties).rest;
+    if (utils::explicitly_requires_paged_attention(user_properties)) {
+        auto [device_properties, scheduler_config] =
+            utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
+        device_properties["GGML_PAGED"] = "YES";
+        auto compiled_model = utils::singleton_core().compile_model(models_path, "GGML", device_properties);
+        return std::make_unique<ContinuousBatchingAdapter>(compiled_model, tokenizer, scheduler_config, GenerationConfig{});
+    }
+    auto compiled_model = utils::singleton_core().compile_model(models_path, "GGML", properties);
+    return std::make_unique<StatefulLLMPipeline>(compiled_model.create_infer_request(), tokenizer);
+}
+
 // This is a decorator function that wraps a generation callable to apply parsers and reset them before generation if needed.
 ov::genai::DecodedResults run_generate_with_parsers(const ov::genai::OptionalGenerationConfig& generation_config,
                  const ov::genai::StreamerVariant& streamer,
@@ -299,6 +326,13 @@ ov::genai::LLMPipeline::LLMPipeline(
     m_device(device) {
     auto start_time = std::chrono::steady_clock::now();
 
+    if (is_ggml_gguf(models_path, device)) {
+        m_pimpl = create_ggml_pipeline(models_path, tokenizer, user_properties);
+        utils::log_attention_backend(m_pimpl->get_attention_backend());
+        m_pimpl->save_load_time(start_time);
+        return;
+    }
+
     bool is_npu_requested = ov::genai::utils::is_npu_requested(device, user_properties);
     auto [properties, attention_backend] = utils::extract_attention_backend(user_properties, is_npu_requested);
     bool has_draft_model = properties.find(utils::DRAFT_MODEL_ARG_NAME) != properties.end();
@@ -359,6 +393,13 @@ ov::genai::LLMPipeline::LLMPipeline(
     const ov::AnyMap& user_properties) :
     m_device(device) {
     auto start_time = std::chrono::steady_clock::now();
+
+    if (is_ggml_gguf(models_path, device)) {
+        m_pimpl = create_ggml_pipeline(models_path, Tokenizer(models_path), user_properties);
+        utils::log_attention_backend(m_pimpl->get_attention_backend());
+        m_pimpl->save_load_time(start_time);
+        return;
+    }
 
     bool is_npu_requested = ov::genai::utils::is_npu_requested(device, user_properties);
     auto [properties, attention_backend] = utils::extract_attention_backend(user_properties, is_npu_requested);
