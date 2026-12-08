@@ -154,8 +154,10 @@ bool is_skipped_on_decode(int32_t token_type) {
     return token_type == GGUF_TOKEN_CONTROL;
 }
 
+// No capture groups: SpecialTokensSplit falls back to the full match, and one group per token makes
+// PCRE2 matching very slow for vocabularies with thousands of special tokens.
 std::string quote_meta(const std::string& str) {
-    std::string result = "(";
+    std::string result;
     for (char c : str) {
         const auto byte = static_cast<unsigned char>(c);
         // Escaping UTF-8 bytes of non-ASCII characters would break the regex.
@@ -164,7 +166,6 @@ std::string quote_meta(const std::string& str) {
         }
         result += static_cast<char>(c);
     }
-    result += ")";
     return result;
 }
 
@@ -207,6 +208,23 @@ std::vector<std::string> get_split_regex(const std::string& pre) {
              // ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
              "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| "
              "?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+         }},
+        // Matches the HF tokenizer: case runs split (HelloWorld -> Hello|World). llama.cpp's std::regex
+        // fallback folds \p{Lu}/\p{Ll} into one letter class and keeps such words whole.
+        {"flint",
+         {
+             "\\p{N}{1,3}",
+             // [U+4E00-U+9FA5 U+3040-U+309F U+30A0-U+30FF]+ as UTF-8 bytes, independent of the MSVC code page
+             "[\xe4\xb8\x80-\xe9\xbe\xa5\xe3\x81\x80-\xe3\x82\x9f\xe3\x82\xa0-\xe3\x83\xbf]+",
+             "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'"
+             "[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+["
+             "\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| "
+             "?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+         }},
+        {"qwen35",
+         {
+             "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| "
+             "?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
          }},
         {"smollm",
          {
@@ -424,29 +442,6 @@ std::vector<std::vector<uint8_t>> parse_bbpe_vocab(const std::vector<std::string
     return res;
 }
 
-// Gemma 4: BPE over raw UTF-8 (no GPT-2 byte-to-unicode mapping); spaces are "▁" in the vocabulary.
-std::vector<uint8_t> raw_bytes(const std::string& s) {
-    return std::vector<uint8_t>(s.begin(), s.end());
-}
-
-// What the detokenizer emits for a piece: "▁" is a space, and "<0xHH>" is the byte itself.
-std::vector<uint8_t> decoded_piece(const std::string& piece) {
-    if (piece.size() == 6 && piece.compare(0, 3, "<0x") == 0 && piece[5] == '>' && std::isxdigit(static_cast<unsigned char>(piece[3])) &&
-        std::isxdigit(static_cast<unsigned char>(piece[4]))) {
-        return {static_cast<uint8_t>(std::stoi(piece.substr(3, 2), nullptr, 16))};
-    }
-    std::string out;
-    for (size_t i = 0; i < piece.size();) {
-        if (piece.compare(i, 3, "\xE2\x96\x81") == 0) {  // U+2581
-            out.push_back(' ');
-            i += 3;
-        } else {
-            out.push_back(piece[i++]);
-        }
-    }
-    return raw_bytes(out);
-}
-
 ov::OutputVector parse_bbpe_config(const std::map<std::string, GGUFMetaData>& tokenizer_config,
                                    ov::OutputVector inputs,
                                    const FactoryCreateType& create_func,
@@ -537,224 +532,6 @@ ov::OutputVector parse_bbpe_config(const std::map<std::string, GGUFMetaData>& to
     };
 
     return create_func("BPETokenizer", inputs, attributes);
-}
-
-// ---- SentencePiece ("llama" tokenizer model) --------------------------------------------------
-// The GGUF holds the vocabulary as pieces, scores and token types, which is all a SentencePiece model
-// is. It is serialized as a ModelProto (minimal protobuf writer below) and handed to the
-// SentencepieceTokenizer / SentencepieceDetokenizer ops of openvino_tokenizers, wired like its converter.
-namespace {
-
-void pb_varint(std::string& s, uint64_t v) {
-    while (v >= 0x80) {
-        s.push_back(static_cast<char>(v | 0x80));
-        v >>= 7;
-    }
-    s.push_back(static_cast<char>(v));
-}
-void pb_tag(std::string& s, uint32_t field, uint32_t wire) {
-    pb_varint(s, (static_cast<uint64_t>(field) << 3) | wire);
-}
-void pb_int(std::string& s, uint32_t field, int64_t v) {  // negative values take the full 10 bytes
-    pb_tag(s, field, 0);
-    pb_varint(s, static_cast<uint64_t>(v));
-}
-void pb_float(std::string& s, uint32_t field, float f) {
-    pb_tag(s, field, 5);
-    uint32_t u;
-    std::memcpy(&u, &f, sizeof(u));
-    for (int i = 0; i < 4; i++) s.push_back(static_cast<char>((u >> (8 * i)) & 0xFF));
-}
-void pb_str(std::string& s, uint32_t field, const std::string& v) {
-    pb_tag(s, field, 2);
-    pb_varint(s, v.size());
-    s += v;
-}
-
-// sentencepiece_model.proto: ModelProto{pieces=1, trainer_spec=2, normalizer_spec=3},
-// SentencePiece{piece=1, score=2, type=3}, TrainerSpec{model_type=3, vocab_size=4, byte_fallback=35,
-// unk_id=40, bos_id=41, eos_id=42, pad_id=43, unk_surface=44},
-// NormalizerSpec{name=1, add_dummy_prefix=3, remove_extra_whitespaces=4, escape_whitespaces=5}.
-std::string build_sentencepiece_model(const std::vector<std::string>& tokens,
-                                      const std::vector<float>& scores,
-                                      const std::vector<int32_t>& types,
-                                      bool add_space_prefix,
-                                      int64_t unk_id,
-                                      int64_t bos_id,
-                                      int64_t eos_id,
-                                      int64_t pad_id,
-                                      bool unigram,
-                                      bool escape_whitespaces,
-                                      bool remove_extra_whitespaces = false) {
-    std::string model;
-    bool has_bytes = false, has_unk = false;
-    for (size_t i = 0; i < tokens.size(); i++) {
-        const int32_t t = i < types.size() ? types[i] : 1;
-        has_bytes |= t == 6;
-        has_unk |= t == 2;
-    }
-    if (unk_id < 0 || static_cast<size_t>(unk_id) >= tokens.size()) {
-        unk_id = 0;
-    }
-    for (size_t i = 0; i < tokens.size(); i++) {
-        int32_t t = i < types.size() ? types[i] : 1;
-        if (t == 0) t = 1;                                               // undefined -> normal
-        if (!has_unk && static_cast<int64_t>(i) == unk_id) t = 2;        // SentencePiece needs an unknown piece
-        if (t == 2 && static_cast<int64_t>(i) != unk_id) t = 5;          // only one unknown piece; padding slots are unused
-        std::string piece;
-        pb_str(piece, 1, tokens[i]);
-        pb_float(piece, 2, i < scores.size() ? scores[i] : 0.0f);
-        pb_int(piece, 3, t);
-        pb_str(model, 1, piece);
-    }
-    std::string trainer;
-    // BPE merges the adjacent pair whose concatenation scores highest, as llama.cpp's SPM does; PLaMo-2
-    // instead picks the segmentation with the best total score, which is a unigram model.
-    pb_int(trainer, 3, unigram ? 1 : 2);
-    pb_int(trainer, 4, static_cast<int64_t>(tokens.size()));
-    pb_int(trainer, 35, has_bytes ? 1 : 0);
-    pb_int(trainer, 40, unk_id);
-    pb_int(trainer, 41, bos_id);
-    pb_int(trainer, 42, eos_id);
-    pb_int(trainer, 43, pad_id);
-    pb_str(trainer, 44, tokens[static_cast<size_t>(unk_id)]);
-    pb_str(model, 2, trainer);
-    std::string normalizer;
-    pb_str(normalizer, 1, "identity");
-    pb_int(normalizer, 3, add_space_prefix ? 1 : 0);
-    pb_int(normalizer, 4, remove_extra_whitespaces ? 1 : 0);
-    pb_int(normalizer, 5, escape_whitespaces ? 1 : 0);
-    pb_str(model, 3, normalizer);
-    return model;
-}
-
-}  // namespace
-
-std::tuple<std::shared_ptr<ov::Model>, std::shared_ptr<ov::Model>> create_sentencepiece_tokenizer(
-    const std::map<std::string, GGUFMetaData>& tokenizer_config,
-    const FactoryCreateType& create_func,
-    const std::string& model_name = "llama") {
-    const bool plamo2 = model_name == "plamo2";
-    std::vector<std::string> tokens;
-    if (auto v = std::get_if<std::vector<std::string>>(&tokenizer_config.at("tokens"))) tokens = *v;
-    auto tensor_vec = [&](const char* key, auto zero) {
-        using T = decltype(zero);
-        std::vector<T> out;
-        auto it = tokenizer_config.find(key);
-        if (it != tokenizer_config.end()) {
-            if (auto t = std::get_if<ov::Tensor>(&it->second)) {
-                const T* d = t->data<T>();
-                out.assign(d, d + t->get_size());
-            }
-        }
-        return out;
-    };
-    auto id_of = [&](const char* key, int64_t fallback) {
-        auto it = tokenizer_config.find(key);
-        if (it != tokenizer_config.end()) {
-            if (auto t = std::get_if<ov::Tensor>(&it->second)) return static_cast<int64_t>(t->data<uint32_t>()[0]);
-        }
-        return fallback;
-    };
-    const auto scores = tensor_vec("scores", 0.0f);
-    auto types = tensor_vec("token_type", int32_t{0});
-    // llama.cpp treats these end-of-generation markers as control tokens even when the GGUF types them
-    // as normal text (older Gemma files do), so they are matched in the prompt and dropped on decode.
-    static const std::set<std::string> eog_markers = {
-        "<|eot_id|>", "<|im_end|>", "<|end|>", "<|return|>", "<|call|>", "<|flush|>", "<|calls|>", "<end_of_turn>",
-        "<|endoftext|>", "</s>", "<|eom_id|>", "<EOT>", "_<EOT>", "[EOT]", "[EOS]", "<|end_of_text|>",
-        "<end_of_utterance>", "<eos>", "<turn|>", "<|tool_response>", "<｜end▁of▁sentence｜>", "[e~["};
-    types.resize(tokens.size(), 1);
-    for (size_t i = 0; i < tokens.size(); i++) {
-        if (types[i] != 3 && types[i] != 6 && eog_markers.count(tokens[i])) types[i] = 3;
-    }
-    // SentencePiece byte fallback needs exactly the 256 pieces "<0x00>".."<0xFF>". Some GGUFs type other
-    // tokens as bytes too (Xverse has "<b'\x00'>"); those are ordinary pieces here, and without a
-    // complete set the fallback is off altogether.
-    auto is_hex_byte = [](const std::string& t) {
-        auto hex = [](char c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'); };
-        return t.size() == 6 && t.compare(0, 3, "<0x") == 0 && hex(t[3]) && hex(t[4]) && t[5] == '>';
-    };
-    size_t n_bytes = 0;
-    for (size_t i = 0; i < tokens.size(); i++) {
-        if (types[i] == 6 && !is_hex_byte(tokens[i])) types[i] = 1;
-        n_bytes += types[i] == 6;
-    }
-    if (n_bytes != 256) {
-        for (auto& t : types) {
-            if (t == 6) t = 1;
-        }
-    }
-    bool add_space_prefix = true;
-    if (auto it = tokenizer_config.find("add_space_prefix"); it != tokenizer_config.end()) {
-        if (auto t = std::get_if<ov::Tensor>(&it->second)) add_space_prefix = t->get_byte_size() > 0 && t->data<uint8_t>()[0] != 0;
-    }
-    // llama.cpp's Unigram normalizer starts every run of non-blanks with a "▁" when it also merges blanks,
-    // which is a dummy prefix plus whitespace collapsing, whatever add_space_prefix says.
-    bool remove_extra_ws = false;
-    if (auto it = tokenizer_config.find("remove_extra_whitespaces"); it != tokenizer_config.end() && model_name == "t5") {
-        if (auto t = std::get_if<ov::Tensor>(&it->second)) remove_extra_ws = t->get_byte_size() > 0 && t->data<uint8_t>()[0] != 0;
-    }
-    add_space_prefix = add_space_prefix || remove_extra_ws;
-    const int64_t unk = id_of("unknown_token_id", 0), bos = id_of("bos_token_id", -1), eos = id_of("eos_token_id", -1),
-                  pad = id_of("padding_token_id", -1);
-    const std::string proto = build_sentencepiece_model(tokens, scores, types, add_space_prefix, unk, bos, eos, pad,
-                                                        /*unigram=*/plamo2 || model_name == "t5", /*escape_whitespaces=*/!plamo2,
-                                                        remove_extra_ws);
-    auto sp_model = std::make_shared<v0::Constant>(element::u8, ov::Shape{proto.size()}, proto.data())->output(0);
-
-    // ---- tokenizer ----
-    auto input = std::make_shared<v0::Parameter>(element::string, PartialShape{Dimension::dynamic()});
-    // Control and user-defined pieces found in the text are single tokens (llama.cpp parses them as special).
-    std::vector<std::pair<std::string, int32_t>> specials;
-    for (size_t i = 0; i < tokens.size() && i < types.size(); i++) {
-        if (is_atomic_token(types[i]) && !tokens[i].empty()) specials.emplace_back(tokens[i], static_cast<int32_t>(i));
-    }
-    std::sort(specials.begin(), specials.end(), std::greater<>());
-    std::vector<std::string> special_strings;
-    std::vector<int32_t> special_ids;
-    for (const auto& sp : specials) {
-        special_strings.push_back(sp.first);
-        special_ids.push_back(sp.second);
-    }
-    ov::OutputVector inputs = {sp_model, input->output(0)};
-    if (!specials.empty()) {
-        auto strs = create_string_constant(special_strings);
-        inputs.insert(inputs.end(), strs.begin(), strs.end());
-        inputs.push_back(std::make_shared<v0::Constant>(element::i32, ov::Shape{special_ids.size()}, special_ids)->output(0));
-    }
-    // GGUF models get no BOS/EOS from the tokenizer itself (the chat template, or the caller, supplies them).
-    auto sp = create_func("SentencepieceTokenizer",
-                          inputs,
-                          {{"add_bos", false}, {"add_eos", false}, {"reverse", true}, {"alpha", 1.0f}, {"nbest_size", 1}});
-    ov::Output<ov::Node> indices = sp[0], values = sp[1], dense_shape = sp[2];
-    auto pad_value = std::make_shared<v0::Constant>(element::i32, ov::Shape{}, static_cast<int32_t>(std::max<int64_t>(pad, 0)));
-    auto zero_value = std::make_shared<v0::Constant>(element::i32, ov::Shape{}, 0);
-    auto one_value = std::make_shared<v0::Constant>(element::i32, ov::Shape{}, 1);
-    auto padded = std::make_shared<v3::Broadcast>(pad_value, dense_shape, ov::op::BroadcastType::BIDIRECTIONAL);
-    auto mask_zero = std::make_shared<v3::Broadcast>(zero_value, dense_shape, ov::op::BroadcastType::BIDIRECTIONAL);
-    auto ones = std::make_shared<v3::Broadcast>(one_value, std::make_shared<v3::ShapeOf>(values), ov::op::BroadcastType::BIDIRECTIONAL);
-    ov::Output<ov::Node> input_ids = std::make_shared<v3::ScatterNDUpdate>(padded, indices, values);
-    ov::Output<ov::Node> attention_mask = std::make_shared<v3::ScatterNDUpdate>(mask_zero, indices, ones);
-    // reverse=true tokenizes right-aligned (left padding); put the rows back in reading order
-    auto last_axis = std::make_shared<v0::Constant>(element::i64, ov::Shape{1}, std::vector<int64_t>{-1});
-    input_ids = std::make_shared<v1::Reverse>(input_ids, last_axis, v1::Reverse::Mode::INDEX);
-    attention_mask = std::make_shared<v1::Reverse>(attention_mask, last_axis, v1::Reverse::Mode::INDEX);
-    input_ids = std::make_shared<v0::Convert>(input_ids, element::i64);
-    attention_mask = std::make_shared<v0::Convert>(attention_mask, element::i64);
-    input_ids.get_tensor().add_names({"input_ids"});
-    attention_mask.get_tensor().add_names({"attention_mask"});
-    auto tokenizer = std::make_shared<Model>(ov::OutputVector{input_ids, attention_mask}, ParameterVector{input}, "tokenizer");
-
-    // ---- detokenizer ----
-    auto token_ids = std::make_shared<v0::Parameter>(element::i64, PartialShape{Dimension::dynamic(), Dimension::dynamic()});
-    auto ids32 = std::make_shared<v0::Convert>(token_ids, element::i32);
-    auto text = create_func("SentencepieceDetokenizer", {sp_model, ids32->output(0)}, {});
-    auto valid = create_func("UTF8Validate", text, {{"replace_mode", true}});
-    auto packed = create_func("StringTensorPack", valid, {});
-    packed[0].get_tensor().add_names({"string_output"});
-    auto detokenizer = std::make_shared<Model>(packed, ParameterVector{token_ids}, "detokenizer");
-    return {tokenizer, detokenizer};
 }
 
 // WordPiece ("bert") vocabularies: BERT's uncased normalization (NFD, lower case, accents and control
@@ -891,15 +668,24 @@ static void pb_append_tag_len(std::vector<uint8_t>& buf, uint32_t field, const s
     buf.insert(buf.end(), msg.begin(), msg.end());
 }
 
+// SentencePiece flavours of the GGUF tokenizer models. llama is SentencePiece BPE; t5 (llama.cpp
+// UGM) and plamo2/plamo3 are unigram (Viterbi over the piece scores). PLaMo pieces spell spaces
+// literally, so their whitespace is neither escaped to U+2581 nor collapsed.
+struct SpmOptions {
+    bool unigram = false;
+    bool add_dummy_prefix = true;
+    bool remove_extra_whitespaces = true;
+    bool escape_whitespaces = true;
+};
+
 static std::vector<uint8_t> build_spm_model_proto(const std::vector<std::string>& tokens,
-                                                   const std::vector<float>& scores,
-                                                   const std::vector<int32_t>& token_types,
-                                                   bool add_dummy_prefix,
-                                                   bool remove_extra_whitespaces,
-                                                   int32_t unk_id = -1,
-                                                   int32_t bos_id = -1,
-                                                   int32_t eos_id = -1,
-                                                   int32_t pad_id = -1) {
+                                                  const std::vector<float>& scores,
+                                                  const std::vector<int32_t>& token_types,
+                                                  const SpmOptions& options,
+                                                  int32_t unk_id = -1,
+                                                  int32_t bos_id = -1,
+                                                  int32_t eos_id = -1,
+                                                  int32_t pad_id = -1) {
     std::vector<uint8_t> proto;
     // SentencePiece resolves BOS/EOS/UNK/PAD by piece string (TrainerSpec.bos_piece etc.), not by
     // id, so override those strings with the actual vocab pieces at the GGUF's token ids.
@@ -941,12 +727,12 @@ static std::vector<uint8_t> build_spm_model_proto(const std::vector<std::string>
         pb_append_tag_len(proto, 1, piece_msg);
     }
 
-    // trainer_spec (field 2): model_type=BPE, byte_fallback=true, special-token ids/pieces from
+    // trainer_spec (field 2): model_type=BPE/UNIGRAM, byte_fallback=true, special-token ids/pieces from
     // the GGUF (SentencePiece's own bos_id=1/eos_id=2/unk_id=0 defaults don't match GGUF ids).
     {
         std::vector<uint8_t> ts;
         ts.push_back(0x18);  // field 3 varint (model_type)
-        pb_append_varint(ts, 2);  // BPE
+        pb_append_varint(ts, options.unigram ? 1 : 2);  // UNIGRAM : BPE
         auto put_id = [&ts](uint32_t field, int32_t id) {
             if (id < 0)
                 return;
@@ -985,9 +771,11 @@ static std::vector<uint8_t> build_spm_model_proto(const std::vector<std::string>
         ns.insert(ns.end(), name.begin(), name.end());
         // field 3: add_dummy_prefix
         pb_append_varint(ns, (3ULL << 3) | 0);
-        ns.push_back(add_dummy_prefix ? 1 : 0);
+        ns.push_back(options.add_dummy_prefix ? 1 : 0);
         pb_append_varint(ns, (4ULL << 3) | 0);
-        ns.push_back(remove_extra_whitespaces ? 1 : 0);
+        ns.push_back(options.remove_extra_whitespaces ? 1 : 0);
+        pb_append_varint(ns, (5ULL << 3) | 0);
+        ns.push_back(options.escape_whitespaces ? 1 : 0);
         pb_append_tag_len(proto, 3, ns);
     }
 
@@ -1075,6 +863,26 @@ static void promote_unknown_token_type(std::vector<int32_t>& token_types,
         token_types[unk_id] = 2;
 }
 
+// Defaults follow llama.cpp (llama-vocab.cpp); explicit GGUF flags win.
+static SpmOptions spm_options(const std::string& tokenizer_model,
+                              const std::map<std::string, GGUFMetaData>& tokenizer_config) {
+    SpmOptions options;
+    if (tokenizer_model == "llama") {
+        options.add_dummy_prefix = read_tokenizer_flag(tokenizer_config, "add_space_prefix", true);
+        return options;
+    }
+    options.unigram = true;
+    options.add_dummy_prefix = read_tokenizer_flag(tokenizer_config, "add_space_prefix", false);
+    options.remove_extra_whitespaces = read_tokenizer_flag(tokenizer_config, "remove_extra_whitespaces", false);
+    options.escape_whitespaces = tokenizer_model == "t5";
+    return options;
+}
+
+static bool is_sentencepiece_model(const std::string& tokenizer_model) {
+    return tokenizer_model == "llama" || tokenizer_model == "t5" || tokenizer_model == "plamo2" ||
+           tokenizer_model == "plamo3";
+}
+
 // A u8 Constant holding the bytes of @p str, as expected by the string ops.
 static ov::Output<ov::Node> u8_string_constant(const std::string& str) {
     ov::Tensor tensor(ov::element::u8, {str.size()});
@@ -1082,11 +890,12 @@ static ov::Output<ov::Node> u8_string_constant(const std::string& str) {
     return std::make_shared<v0::Constant>(tensor)->output(0);
 }
 
-// Build SentencePiece (model="llama") tokenizer outputs from a serialized ModelProto via the
+// Build SentencePiece (llama, t5, plamo2, plamo3) tokenizer outputs from a serialized ModelProto via the
 // SentencepieceTokenizer op.
 static ov::OutputVector parse_spm_config(const std::map<std::string, GGUFMetaData>& tokenizer_config,
-                                          ov::OutputVector inputs,
-                                          const FactoryCreateType& create_func) {
+                                         const std::string& tokenizer_model,
+                                         ov::OutputVector inputs,
+                                         const FactoryCreateType& create_func) {
     // tokenizer_config outlives this call, so read the vocabulary in place instead of copying it.
     const auto* vocab_ptr = std::get_if<std::vector<std::string>>(&tokenizer_config.at("tokens"));
     ov::Tensor token_types_tensor;
@@ -1113,9 +922,6 @@ static ov::OutputVector parse_spm_config(const std::map<std::string, GGUFMetaDat
 
     promote_unknown_token_type(token_types, tokenizer_config);
 
-    // Leading metaspace prefix; gemma3 sets it false.
-    const bool add_space_prefix = read_tokenizer_flag(tokenizer_config, "add_space_prefix", true);
-
     // Special-token ids from the GGUF, baked into the SP proto's trainer_spec.
     const int32_t unk_id = read_tokenizer_id(tokenizer_config, "unknown_token_id");
     const int32_t bos_id = read_tokenizer_id(tokenizer_config, "bos_token_id");
@@ -1123,8 +929,14 @@ static ov::OutputVector parse_spm_config(const std::map<std::string, GGUFMetaDat
     const int32_t pad_id = read_tokenizer_id(tokenizer_config, "padding_token_id");
 
     // Build the serialized ModelProto and wrap as a u8 Constant (first input to SentencepieceTokenizer)
-    auto proto_bytes =
-        build_spm_model_proto(vocab, scores, token_types, add_space_prefix, true, unk_id, bos_id, eos_id, pad_id);
+    auto proto_bytes = build_spm_model_proto(vocab,
+                                             scores,
+                                             token_types,
+                                             spm_options(tokenizer_model, tokenizer_config),
+                                             unk_id,
+                                             bos_id,
+                                             eos_id,
+                                             pad_id);
     auto sp_model_const = std::make_shared<v0::Constant>(element::u8, Shape{proto_bytes.size()}, proto_bytes.data());
 
     // inputs = SpecialTokensSplit outputs: [ragged_begins(0), ragged_ends(1), begins(2), ends(3), chars(4), ...]
@@ -1175,24 +987,21 @@ build_tokenizer_models(const std::shared_ptr<void>& shared_object_ov_tokenizers,
     FactoryCreateType create_func =
         reinterpret_cast<FactoryCreateType>(get_symbol(shared_object_ov_tokenizers, "create_tokenizer_node"));
 
-    std::string model{};
+    std::string tokenizer_model{};
     if (auto val = std::get_if<std::string>(&tokenizer_config.at("model"))) {
-        model = *val;
+        tokenizer_model = *val;
     }
-    // Unigram SentencePiece and WordPiece build their own graphs; BOS/EOS come from TokenizerImpl::add_gguf_special_tokens.
-    if (model == "t5" || model == "plamo2") {
-        auto [tok, detok] = create_sentencepiece_tokenizer(tokenizer_config, create_func, model);
-        return {tok, detok, tokenizer_config};
-    }
-    if (model == "bert") {
+    // WordPiece builds its own graphs; BOS/EOS come from TokenizerImpl::add_gguf_special_tokens.
+    if (tokenizer_model == "bert") {
         auto [tok, detok] = create_wordpiece_tokenizer(tokenizer_config, create_func);
         return {tok, detok, tokenizer_config};
     }
-    // plamo2 uses the same SentencePiece BPE format as llama
-    const std::string effective_model = (model == "plamo2") ? "llama" : model;
-    OPENVINO_ASSERT(effective_model == "gpt2" || effective_model == "llama" || effective_model == "gemma4",
-                    "[gguf tokenizer] Unsupported tokenizer model '", model,
-                    "'. Supported: 'gpt2' (BPE), 'llama'/'plamo2' (SentencePiece BPE), 'gemma4' (SPM-style BPE).");
+    const bool sentencepiece = is_sentencepiece_model(tokenizer_model);
+    OPENVINO_ASSERT(sentencepiece || tokenizer_model == "gpt2" || tokenizer_model == "gemma4",
+                    "[gguf tokenizer] Unsupported tokenizer.ggml.model '",
+                    tokenizer_model,
+                    "'. Supported: 'gpt2' (BPE), 'llama' (SentencePiece BPE), 't5'/'plamo2'/'plamo3' (SentencePiece "
+                    "unigram), 'gemma4' (SPM-style BPE).");
 
     OutputVector outputs = create_func("StringTensorUnpack", {tokenizer_input}, {});
 
@@ -1200,7 +1009,7 @@ build_tokenizer_models(const std::shared_ptr<void>& shared_object_ov_tokenizers,
     // string (indices 0,1,2 = begins/ends/chars) before the ragged dimension is added. It does
     // NOT prepend a leading metaspace (llama.cpp gemma4: add_space_prefix=false), so only the
     // space->metaspace replacement is applied.
-    if (effective_model == "gemma4") {
+    if (tokenizer_model == "gemma4") {
         const std::string metaspace = "\xe2\x96\x81";  // U+2581 ▁
         ov::OutputVector in(outputs.begin(), outputs.begin() + 3);
         in.push_back(u8_string_constant(" "));
@@ -1242,15 +1051,28 @@ build_tokenizer_models(const std::shared_ptr<void>& shared_object_ov_tokenizers,
     inputs_to_split.push_back(const_special_tokens->output(0));
     outputs = create_func("SpecialTokensSplit", inputs_to_split, {});
 
-    if (effective_model == "llama") {
+    if (sentencepiece) {
         // SentencePiece: SP handles word splitting internally; skip BPE-style RegexSplit.
         // outputs[0..2] = ragged string (begins, ends, chars) from SpecialTokensSplit.
-        outputs = parse_spm_config(tokenizer_config, outputs, create_func);
+        if (tokenizer_model == "plamo3") {
+            // PLaMo-3 pre-segmentation (llama.cpp llm_tokenizer_plamo2 with pre_segment): isolate
+            // <|plamo:...|> tags, runs of 2+ spaces and runs of 4+ identical characters other than
+            // '\n', and drop the U+EE00 boundary marker.
+            const auto split = [&](const std::string& pattern, const std::string& behaviour) {
+                outputs.push_back(u8_string_constant(pattern));
+                outputs = create_func("RegexSplit",
+                                      outputs,
+                                      {{"behaviour", behaviour}, {"invert", false}, {"max_splits", -1}});
+            };
+            split("<\\|plamo:[^|\\s\\x{1C}-\\x{1F}]{0,64}\\|>| {2,}|([^\\n])\\1{3,}", "isolate");
+            split("\\x{EE00}", "remove");
+        }
+        outputs = parse_spm_config(tokenizer_config, tokenizer_model, outputs, create_func);
         // outputs = [begins, ends, values] (ragged token ids, i32)
     } else {
         // BPE: gpt2 is byte-level BPE with regex pre-tokenization; gemma4 is SPM-style BPE over
         // the raw-UTF8 vocab, split only on newlines (mirrors llama.cpp's GEMMA4 pre-type).
-        if (effective_model == "gemma4") {
+        if (tokenizer_model == "gemma4") {
             const std::string newline_split = "[^\\n]+|[\\n]+";
             ov::Tensor ov_split_re(ov::element::u8, {newline_split.size()});
             std::memcpy(ov_split_re.data<uint8_t>(), newline_split.data(), newline_split.size());
@@ -1303,10 +1125,10 @@ build_tokenizer_models(const std::shared_ptr<void>& shared_object_ov_tokenizers,
             }
         }
         const bool default_add_bos =
-            (effective_model == "llama") || (effective_model == "gemma4") || pre_tokenizer_adds_bos(pre);
+            (tokenizer_model == "llama") || (tokenizer_model == "gemma4") || pre_tokenizer_adds_bos(pre);
 
         const bool add_bos = read_tokenizer_flag(tokenizer_config, "add_bos_token", default_add_bos);
-        const bool add_eos = read_tokenizer_flag(tokenizer_config, "add_eos_token", false);
+        const bool add_eos = read_tokenizer_flag(tokenizer_config, "add_eos_token", tokenizer_model == "t5");
         const int32_t bos_id = read_tokenizer_id(tokenizer_config, "bos_token_id");
         const int32_t eos_id = read_tokenizer_id(tokenizer_config, "eos_token_id");
 
@@ -1372,7 +1194,7 @@ build_tokenizer_models(const std::shared_ptr<void>& shared_object_ov_tokenizers,
         std::make_shared<v0::Parameter>(element::i64, PartialShape{Dimension::dynamic(), Dimension::dynamic()});
 
     std::shared_ptr<Model> detokenizer;
-    if (effective_model == "llama") {
+    if (sentencepiece) {
         // SentencepieceDetokenizer: takes (sp_model_u8, token_ids_i32) → ragged string
         std::vector<int32_t> spm_types(token_types.data<int32_t>(),
                                        token_types.data<int32_t>() + token_types.get_size());
@@ -1385,8 +1207,9 @@ build_tokenizer_models(const std::shared_ptr<void>& shared_object_ov_tokenizers,
         // Mirror the tokenizer's add_space_prefix so detokenization strips the leading
         // metaspace symmetrically; SentencePiece otherwise strips leading whitespace even
         // when add_dummy_prefix is false.
-        const bool detok_add_space_prefix = read_tokenizer_flag(tokenizer_config, "add_space_prefix", true);
-        auto proto_bytes = build_spm_model_proto(tokens, spm_scores, spm_types, detok_add_space_prefix, false);
+        auto detok_options = spm_options(tokenizer_model, tokenizer_config);
+        detok_options.remove_extra_whitespaces = false;
+        auto proto_bytes = build_spm_model_proto(tokens, spm_scores, spm_types, detok_options);
         auto sp_model_const =
             std::make_shared<v0::Constant>(element::u8, Shape{proto_bytes.size()}, proto_bytes.data());
         auto ids_i32 = std::make_shared<v0::Convert>(detokenizer_input, element::i32)->output(0);
@@ -1398,17 +1221,27 @@ build_tokenizer_models(const std::shared_ptr<void>& shared_object_ov_tokenizers,
         packed[0].get_tensor().add_names({"string_output"});
         detokenizer = std::make_shared<Model>(packed, ParameterVector{detokenizer_input}, "detokenizer");
     } else {
-        // BPE detokenizer: VocabDecoder + FuzeRagged + UTF8Validate. gpt2 uses GPT-2 byte
-        // decoding of the vocab; gemma4 pieces decode to raw UTF-8 ("▁" -> space, "<0xHH>" -> the
-        // byte). Atomic tokens stay literal in both.
-        std::vector<std::vector<uint8_t>> vocab;
-        if (effective_model == "gemma4") {
+        // BPE detokenizer: VocabDecoder + FuzeRagged + UTF8Validate.
+        const bool byte_encode = (tokenizer_model != "gemma4");
+        auto vocab = parse_bbpe_vocab(tokens, token_types, byte_encode);
+        if (tokenizer_model == "gemma4") {
+            // Unescape ordinary pieces before concatenation, preserving literal atomic tokens.
+            const std::string metaspace = "\xe2\x96\x81";
             for (size_t i = 0; i < tokens.size(); ++i) {
-                vocab.push_back(is_atomic_token(token_types.data<int32_t>()[i]) ? raw_bytes(tokens[i])
-                                                                                : decoded_piece(tokens[i]));
+                if (is_atomic_token(token_types_data[i])) {
+                    continue;
+                }
+                auto pos = tokens[i].find(metaspace);
+                if (pos == std::string::npos) {
+                    continue;
+                }
+                auto piece = tokens[i];
+                do {
+                    piece.replace(pos, metaspace.size(), " ");
+                    pos = piece.find(metaspace, pos + 1);
+                } while (pos != std::string::npos);
+                vocab[i].assign(piece.begin(), piece.end());
             }
-        } else {
-            vocab = parse_bbpe_vocab(tokens, token_types);
         }
         ov::OutputVector const_vocab = create_string_constant(vocab);
         OutputVector detokenizer_outputs = {detokenizer_input};
