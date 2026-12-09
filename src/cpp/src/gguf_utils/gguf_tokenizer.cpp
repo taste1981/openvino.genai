@@ -1381,13 +1381,20 @@ std::function<std::string(const std::string&)> gguf_chat_template_patcher(
         return utils::patch_chat_template_undefined_tests;
     }
     // Qwen4's GGUF template is the full protocol encoder ("for compatibility only" in the file),
-    // which minja cannot parse (namespace/sort constructs). Use the standard Qwen chat layout;
-    // the tool-calling protocol segments are not rendered by this fallback.
+    // which minja cannot parse (namespace/sort constructs). Re-render its chat structure for
+    // text-only conversations: the reasoning-effort system message and the <think> block, which
+    // the bare Qwen layout lacks -- without the open <think> tag the model writes its reasoning
+    // into the visible text instead of after it. The tool-calling protocol segments are not
+    // rendered by this fallback.
     if (const auto* pre = get_if_exist<std::string>(tokenizer_config, "pre"); pre && *pre == "qwen4") {
         return [](const std::string&) {
             return std::string(
-                "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}"
-                "{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}");
+                "{{ '<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n' }}"
+                "{% for message in messages %}"
+                "{% if message.role == 'assistant' %}{{ '<|im_start|>assistant\n' + message.content + '<|im_end|>\n' }}"
+                "{% else %}{{ '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>\n' }}{% endif %}"
+                "{% endfor %}"
+                "{% if add_generation_prompt %}{{ '<|im_start|>assistant\n<think>' }}{% endif %}");
         };
     }
     return {};
