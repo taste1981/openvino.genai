@@ -226,6 +226,13 @@ std::vector<std::string> get_split_regex(const std::string& pre) {
              "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| "
              "?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
          }},
+        // Qwen4's tokenization_qwen4.py pattern: the same alternation as qwen35, with the
+        // contractions in one case-insensitive group.
+        {"qwen4",
+         {
+             "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| "
+             "?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+         }},
         {"smollm",
          {
              "\\p{N}",
@@ -1372,6 +1379,16 @@ std::function<std::string(const std::string&)> gguf_chat_template_patcher(
     // Qwen3.5 templates test "enable_thinking is undefined"; reuse the Qwen3.5 VLM patch.
     if (const auto* pre = get_if_exist<std::string>(tokenizer_config, "pre"); pre && *pre == "qwen35") {
         return utils::patch_chat_template_undefined_tests;
+    }
+    // Qwen4's GGUF template is the full protocol encoder ("for compatibility only" in the file),
+    // which minja cannot parse (namespace/sort constructs). Use the standard Qwen chat layout;
+    // the tool-calling protocol segments are not rendered by this fallback.
+    if (const auto* pre = get_if_exist<std::string>(tokenizer_config, "pre"); pre && *pre == "qwen4") {
+        return [](const std::string&) {
+            return std::string(
+                "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}"
+                "{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}");
+        };
     }
     return {};
 }
